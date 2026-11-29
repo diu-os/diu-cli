@@ -96,22 +96,10 @@ fn valid_module_id(s: &str) -> bool {
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
-fn cmd_new(args: &[String]) -> ExitCode {
-    let Some(module_id) = args.first() else {
-        eprintln!("diu new: missing <module_id> (^[a-z][a-z0-9_]{{2,63}}$)");
-        return ExitCode::FAILURE;
-    };
-    if !valid_module_id(module_id) {
-        eprintln!("diu new: module_id must match ^[a-z][a-z0-9_]{{2,63}}$ (got `{module_id}`)");
-        return ExitCode::FAILURE;
-    }
-    let dir = PathBuf::from(module_id);
-    if dir.exists() {
-        eprintln!("diu new: `{module_id}/` already exists");
-        return ExitCode::FAILURE;
-    }
-
-    let doc = json!({
+/// The `gene.json` skeleton `diu new` writes. Every REPLACE marker is refused by the
+/// kernel Gate 1 (Q-677), so an unedited skeleton can never pass `diu test`.
+fn skeleton_doc(module_id: &str) -> Value {
+    json!({
         "identity": {
             "module_id": module_id,
             "version": "0.1.0",
@@ -135,7 +123,25 @@ fn cmd_new(args: &[String]) -> ExitCode {
         },
         "known_limitations": "REPLACE: domain of validity and what the model deliberately ignores (min 40 chars — protected block).",
         "verification_test": "REPLACE: one reproducible check (min 20 chars)."
-    });
+    })
+}
+
+fn cmd_new(args: &[String]) -> ExitCode {
+    let Some(module_id) = args.first() else {
+        eprintln!("diu new: missing <module_id> (^[a-z][a-z0-9_]{{2,63}}$)");
+        return ExitCode::FAILURE;
+    };
+    if !valid_module_id(module_id) {
+        eprintln!("diu new: module_id must match ^[a-z][a-z0-9_]{{2,63}}$ (got `{module_id}`)");
+        return ExitCode::FAILURE;
+    }
+    let dir = PathBuf::from(module_id);
+    if dir.exists() {
+        eprintln!("diu new: `{module_id}/` already exists");
+        return ExitCode::FAILURE;
+    }
+
+    let doc = skeleton_doc(module_id);
 
     let readme = format!(
         "# {module_id} — DIU OS gene\n\n\
@@ -428,6 +434,24 @@ mod tests {
         });
         let failures = validate_gate1(&doc, ValidateGate1Options::default());
         assert!(failures.iter().any(|f| f.message.contains("Q-95")));
+    }
+
+    /// Q-677 — the REAL skeleton, with only ORCID and DOI filled in, still fails: every
+    /// REPLACE marker is a Gate 1 failure. Before Q-677 this document passed Gate 1.
+    #[test]
+    fn q677_real_skeleton_with_ids_only_still_fails() {
+        assert!(
+            !validate_gate1(&skeleton_doc("my_gene"), ValidateGate1Options::default()).is_empty()
+        );
+        let mut doc = skeleton_doc("my_gene");
+        doc["identity"]["author_orcid"] = json!("0000-0002-1825-0097");
+        doc["mathematical_model"]["source_doi"] = json!("10.1126/science.171.3969.385");
+        let failures = validate_gate1(&doc, ValidateGate1Options::default());
+        let replace = failures
+            .iter()
+            .filter(|f| f.message.contains("REPLACE"))
+            .count();
+        assert_eq!(replace, 7, "{failures:?}");
     }
 
     #[test]
