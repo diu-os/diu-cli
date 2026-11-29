@@ -326,6 +326,12 @@ fn cmd_import(args: &[String]) -> ExitCode {
 
 // ── diu publish ───────────────────────────────────────────────────────────────
 
+/// Body of `POST /projects/:id/drafts`. A new draft starts in `intent`, like the builder
+/// (server `PHASES`; an unknown phase is 400 — Q-678).
+fn create_draft_body(doc: &Value) -> Value {
+    json!({ "doc": doc, "phase": "intent" })
+}
+
 fn cmd_publish(args: &[String]) -> ExitCode {
     let (path, project) = parse_path_and_flag(args, "--project");
     let Some(project_id) = project else {
@@ -364,7 +370,7 @@ fn cmd_publish(args: &[String]) -> ExitCode {
     let resp = match client
         .post(&create_url)
         .bearer_auth(&token)
-        .json(&json!({ "doc": doc, "phase": "draft" }))
+        .json(&create_draft_body(&doc))
         .send()
     {
         Ok(r) => r,
@@ -434,6 +440,23 @@ mod tests {
         });
         let failures = validate_gate1(&doc, ValidateGate1Options::default());
         assert!(failures.iter().any(|f| f.message.contains("Q-95")));
+    }
+
+    /// Q-678 (P0-INT-3 A2) — the server only knows these phases
+    /// (`apps/api-gateway/src/routes/module_drafts.rs` `PHASES`); anything else is 400.
+    #[test]
+    fn q678_publish_creates_draft_in_a_phase_the_server_accepts() {
+        const SERVER_PHASES: [&str; 5] = ["intent", "structure", "math", "build", "validate"];
+        let body = create_draft_body(&json!({}));
+        let phase = body["phase"].as_str().unwrap_or("");
+        assert!(
+            SERVER_PHASES.contains(&phase),
+            "phase `{phase}` → server 400"
+        );
+        assert_eq!(
+            phase, "intent",
+            "a new draft starts where the builder starts"
+        );
     }
 
     /// Q-677 — the REAL skeleton, with only ORCID and DOI filled in, still fails: every
