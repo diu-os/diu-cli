@@ -8,10 +8,10 @@
 //   diu import [path] [--tier N] candidate-import (D-130): Gate 1 + INV-039
 //                                triple. Does NOT publish, does not touch
 //                                modules, does not require DIU_TOKEN.
-//   diu publish [path] --project <uuid>
-//                                create a draft on a platform instance and
-//                                publish it (server re-runs every gate; the
-//                                server is always authoritative)
+//   diu publish [path] --project <uuid> --engine <engine.py> [--inputs <json>]
+//                                draft → engine code → a server sandbox run of
+//                                that exact code → publish (Q-681). The server
+//                                re-runs every gate and is authoritative.
 //   diu mcp                      MCP server over stdio for AI agents (D-139):
 //                                four offline, read-only kernel tools
 //
@@ -20,7 +20,8 @@
 //
 // What the local gate CANNOT check (server-only, by design):
 //   - Q-96 retraction: the retracted_dois list lives on the instance;
-//   - Gate 2 (Quantum review), engine/last_run presence, project ownership.
+//   - the sandbox run of the engine code (publish drives it on the server),
+//     project ownership, the DOI existence advisory (Q-677).
 // `diu test` / `diu import` say so explicitly instead of pretending (K-4).
 
 mod mcp;
@@ -69,8 +70,9 @@ fn print_help() {
          \x20 diu test [gene.json] [--tier N]     run kernel Gate 1 locally (default tier 2)\n\
          \x20 diu import [gene.json] [--tier N]   candidate-import: Gate 1 + INV-039 triple\n\
          \x20                                     (no publish, no DIU_TOKEN, no modules write)\n\
-         \x20 diu publish [gene.json] --project <uuid>\n\
-         \x20                                     create draft + publish on a platform instance\n\
+         \x20 diu publish [gene.json] --project <uuid> --engine <engine.py> [--inputs <in.json>]\n\
+         \x20                                     draft + engine code + server sandbox run + publish\n\
+         \x20                                     (inputs default to the ports' `default` values)\n\
          \x20 diu mcp                             MCP server on stdio for AI agents (offline,\n\
          \x20                                     read-only): claude mcp add diu -- diu mcp\n\n\
          ENV (publish only):\n\
@@ -79,7 +81,7 @@ fn print_help() {
          The local gate is the byte-identical validator the server runs (diu-kernel).\n\
          `diu import` prints a candidate, never a published module. import_refused\n\
          is operational, not a scientific INVALID. Server-only checks (DOI retraction\n\
-         Q-96, Gate 2 review, ownership) still apply on publish.",
+         Q-96, the sandbox run of the engine code, ownership) still apply on publish.",
         env!("CARGO_PKG_VERSION"),
         diu_kernel::VERSION,
     );
@@ -149,13 +151,16 @@ fn cmd_new(args: &[String]) -> ExitCode {
          ```bash\n\
          diu test {module_id}/gene.json     # kernel Gate 1, locally\n\
          diu import {module_id}/gene.json   # candidate (D-130); not published\n\
-         DIU_TOKEN=... diu publish {module_id}/gene.json --project <uuid>\n\
          ```\n\n\
          Gate 1 requires (D-070 §2.5): module_id/semver/title; scientific_purpose ≥ 40 chars;\n\
          ≥ 1 equation **with `source_doi`** (a real DOI — never fabricated, Q-95); every numeric\n\
          port with a physical unit (Q-97); epistemic `default_type` ≤ `max_confidence` ≤ the\n\
-         platform ceiling (`hypothesis`); known_limitations ≥ 40 chars; a verification_test.\n\n\
-         Server-side on publish: DOI retraction list (Q-96), Gate 2 (Quantum review), ownership.\n"
+         platform ceiling (`hypothesis`); known_limitations ≥ 40 chars; a verification_test;\n\
+         no `REPLACE` marker left anywhere; an ORCID, if given, with a valid check digit;\n\
+         port data_type one of scalar | series | matrix | string (Q-677).\n\n\
+         Server-side on publish: DOI retraction list (Q-96), a server sandbox run of the engine\n\
+         code, ownership; an unknown DOI is a warning (Q-677). Publish:\n\
+         DIU_TOKEN=... diu publish {module_id}/gene.json --project <uuid> --engine engine.py\n"
     );
 
     if let Err(e) = std::fs::create_dir_all(&dir)
@@ -222,7 +227,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         println!("Gate 1: PASS ({}, tier {tier})", path.display());
         println!(
             "note: server-only checks still apply on publish — DOI retraction (Q-96),\n\
-             Gate 2 review, ownership. Local PASS is necessary, not sufficient."
+             the sandbox run of the engine code, ownership. Local PASS is necessary, not sufficient."
         );
         ExitCode::SUCCESS
     } else {
@@ -307,7 +312,7 @@ fn cmd_import(args: &[String]) -> ExitCode {
         println!("candidate ≠ published");
         println!(
             "note: Q-96 retraction is POST /api/v1/federation/verify on an instance.\n\
-             Gate 2 and ownership stay on publish. Local PASS is a candidate pin, not a registry row."
+             The sandbox run and ownership stay on publish. Local PASS is a candidate pin, not a registry row."
         );
         ExitCode::SUCCESS
     } else {
@@ -332,28 +337,129 @@ fn create_draft_body(doc: &Value) -> Value {
     json!({ "doc": doc, "phase": "intent" })
 }
 
-fn cmd_publish(args: &[String]) -> ExitCode {
-    let (path, project) = parse_path_and_flag(args, "--project");
-    let Some(project_id) = project else {
-        eprintln!("diu publish: --project <uuid> is required");
-        return ExitCode::FAILURE;
-    };
-    let Ok(token) = std::env::var("DIU_TOKEN") else {
-        eprintln!("diu publish: DIU_TOKEN env var (JWT) is required");
-        return ExitCode::FAILURE;
-    };
-    let api = std::env::var("DIU_API").unwrap_or_else(|_| DEFAULT_API.to_string());
+/// Parsed `diu publish` arguments (Q-681).
+#[derive(Debug, PartialEq)]
+struct PublishArgs {
+    path: PathBuf,
+    project: String,
+    engine: PathBuf,
+    inputs: Option<PathBuf>,
+}
 
-    let doc = match load_doc(&path) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("diu publish: {e}");
-            return ExitCode::FAILURE;
+fn parse_publish_args(args: &[String]) -> Result<PublishArgs, String> {
+    let mut path = PathBuf::from("gene.json");
+    let (mut project, mut engine, mut inputs) = (None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if matches!(flag, "--project" | "--engine" | "--inputs") {
+            let Some(value) = args.get(i + 1) else {
+                return Err(format!("{flag} needs a value"));
+            };
+            match flag {
+                "--project" => project = Some(value.clone()),
+                "--engine" => engine = Some(PathBuf::from(value)),
+                _ => inputs = Some(PathBuf::from(value)),
+            }
+            i += 2;
+        } else {
+            path = PathBuf::from(flag);
+            i += 1;
         }
+    }
+    let project = project.ok_or("--project <uuid> is required")?;
+    let engine = engine.ok_or(
+        "--engine <engine.py> is required: gene.json is the passport, the engine code is a \
+         separate file, and the server publishes only code it has run itself",
+    )?;
+    Ok(PublishArgs {
+        path,
+        project,
+        engine,
+        inputs,
+    })
+}
+
+/// Inputs for the sandbox run when `--inputs` is absent: the declared port defaults —
+/// the same fallback the server's determinism probe uses (`determinism_probe_inputs`).
+fn default_inputs(doc: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for port in doc
+        .get("inputs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(key), Some(default)) =
+            (port.get("key").and_then(Value::as_str), port.get("default"))
+        {
+            out.insert(key.to_string(), default.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// PATCH that stores the engine code byte-for-byte (publish compares its SHA-256)
+/// and moves the draft to `validate`, the only phase publish accepts.
+fn engine_patch_body(code: &str) -> Value {
+    json!({ "engine": { "generated_code": code }, "phase": "validate" })
+}
+
+/// `POST /api/v1/sandbox/run` tied to the draft: the server records this run and
+/// publish later requires it (P0-INT §3).
+fn sandbox_run_body(code: &str, inputs: &Value, draft_id: &str) -> Value {
+    json!({ "code": code, "inputs": inputs, "draft_id": draft_id })
+}
+
+fn fail(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("diu publish: {msg}");
+    ExitCode::FAILURE
+}
+
+/// Send one request; non-2xx becomes `Err(status + body)`.
+fn send_json(req: reqwest::blocking::RequestBuilder, what: &str) -> Result<Value, String> {
+    let resp = req.send().map_err(|e| format!("{what}: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("{what}: server refused ({status}): {text}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("{what}: invalid response: {e}"))
+}
+
+/// `diu publish gene.json --project <uuid> --engine engine.py [--inputs inputs.json]`
+///
+/// The same path as the Module Builder, step by step: draft (`intent`) → engine code +
+/// `validate` → a server sandbox run of that exact code → publish. The server re-runs
+/// every gate and is authoritative; this command only drives it.
+fn cmd_publish(args: &[String]) -> ExitCode {
+    let a = match parse_publish_args(args) {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    let doc = match load_doc(&a.path) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    // Read verbatim: no trim, no newline fix-up — the server hashes the exact string.
+    let code = match std::fs::read_to_string(&a.engine) {
+        Ok(c) if !c.trim().is_empty() => c,
+        Ok(_) => return fail(format!("{}: engine file is empty", a.engine.display())),
+        Err(e) => return fail(format!("{}: {e}", a.engine.display())),
+    };
+    let inputs = match &a.inputs {
+        None => default_inputs(&doc),
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+        {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => return fail(format!("{}: inputs must be a JSON object", p.display())),
+            Err(e) => return fail(format!("{}: {e}", p.display())),
+        },
     };
 
-    // Run the local kernel gate first: refuse to spend a server round-trip on a
-    // doc that the byte-identical validator already rejects.
+    // Local kernel gate first: no server round-trip for a passport the same code rejects.
     let failures = validate_gate1(&doc, ValidateGate1Options::default());
     if !failures.is_empty() {
         eprintln!("diu publish: local Gate 1 FAIL — fix these first (`diu test`):");
@@ -363,61 +469,106 @@ fn cmd_publish(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let client = reqwest::blocking::Client::new();
-
-    // 1. create draft
-    let create_url = format!("{api}/api/v1/projects/{project_id}/drafts");
-    let resp = match client
-        .post(&create_url)
-        .bearer_auth(&token)
-        .json(&create_draft_body(&doc))
-        .send()
+    let Ok(token) = std::env::var("DIU_TOKEN") else {
+        return fail("DIU_TOKEN env var (JWT) is required");
+    };
+    let api = std::env::var("DIU_API").unwrap_or_else(|_| DEFAULT_API.to_string());
+    let api = api.trim_end_matches('/');
+    let project = &a.project;
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
     {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("diu publish: POST {create_url}: {e}");
-            return ExitCode::FAILURE;
-        }
+        Ok(c) => c,
+        Err(e) => return fail(e),
     };
-    if !resp.status().is_success() {
-        eprintln!(
-            "diu publish: create draft failed: {} {}",
-            resp.status(),
-            resp.text().unwrap_or_default()
-        );
-        return ExitCode::FAILURE;
-    }
-    let draft: Value = match resp.json() {
+
+    // 1. draft
+    let draft = match send_json(
+        client
+            .post(format!("{api}/api/v1/projects/{project}/drafts"))
+            .bearer_auth(&token)
+            .json(&create_draft_body(&doc)),
+        "create draft",
+    ) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("diu publish: create draft: invalid response: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return fail(e),
     };
-    let Some(draft_id) = draft.get("draft_id").and_then(|v| v.as_str()) else {
-        eprintln!("diu publish: create draft: no draft_id in response");
-        return ExitCode::FAILURE;
+    let Some(draft_id) = draft
+        .get("draft_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return fail("create draft: no draft_id in response");
     };
     println!("draft created: {draft_id}");
+    let draft_url = format!("{api}/api/v1/projects/{project}/drafts/{draft_id}");
 
-    // 2. publish (server re-runs Gate 1 + retraction + everything else)
-    let publish_url = format!("{api}/api/v1/projects/{project_id}/drafts/{draft_id}/publish");
-    let resp = match client.post(&publish_url).bearer_auth(&token).send() {
-        Ok(r) => r,
+    // 2. engine code + validate
+    if let Err(e) = send_json(
+        client
+            .patch(&draft_url)
+            .bearer_auth(&token)
+            .json(&engine_patch_body(&code)),
+        "store engine code",
+    ) {
+        return fail(e);
+    }
+
+    // 3. server sandbox run of exactly this code
+    let run = match send_json(
+        client
+            .post(format!("{api}/api/v1/sandbox/run"))
+            .bearer_auth(&token)
+            .json(&sandbox_run_body(&code, &inputs, &draft_id)),
+        "sandbox run",
+    ) {
+        Ok(v) => v,
         Err(e) => {
-            eprintln!("diu publish: POST {publish_url}: {e}");
-            return ExitCode::FAILURE;
+            eprintln!("diu publish: the draft stays as {draft_id}; fix the engine and run again");
+            return fail(e);
         }
     };
-    let status = resp.status();
-    let body = resp.text().unwrap_or_default();
-    if status.is_success() {
-        println!("published: {body}");
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("diu publish: server refused ({status}): {body}");
-        eprintln!("(the instance is authoritative — e.g. Q-96 retraction or Gate 2 may apply)");
-        ExitCode::FAILURE
+    println!(
+        "sandbox run: ok in {} ms (inputs {})",
+        run.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+        inputs
+    );
+
+    // 4. publish — the server re-runs Gate 1, the retraction list, the ledger check
+    match send_json(
+        client
+            .post(format!("{draft_url}/publish"))
+            .bearer_auth(&token),
+        "publish",
+    ) {
+        Ok(v) => {
+            let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+            println!(
+                "published: {} {} ({}, determinism {})",
+                field("module_id"),
+                field("version"),
+                field("visibility"),
+                field("determinism_class")
+            );
+            for w in v
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                println!(
+                    "warning [{}]: {}",
+                    w.get("code").and_then(Value::as_str).unwrap_or("-"),
+                    w.get("message").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("diu publish: the draft stays as {draft_id}");
+            fail(e)
+        }
     }
 }
 
@@ -456,6 +607,69 @@ mod tests {
         assert_eq!(
             phase, "intent",
             "a new draft starts where the builder starts"
+        );
+    }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Q-681 — publish needs the engine code; gene.json is the passport, not the code.
+    #[test]
+    fn q681_publish_without_engine_is_refused_locally() {
+        let err = parse_publish_args(&argv(&["gene.json", "--project", "p"])).unwrap_err();
+        assert!(err.contains("--engine"), "{err}");
+        let err = parse_publish_args(&argv(&["gene.json", "--engine", "e.py"])).unwrap_err();
+        assert!(err.contains("--project"), "{err}");
+    }
+
+    #[test]
+    fn q681_publish_args_parse_in_any_order() {
+        let a = parse_publish_args(&argv(&[
+            "--engine",
+            "engine.py",
+            "my/gene.json",
+            "--project",
+            "uuid-1",
+            "--inputs",
+            "in.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            a,
+            PublishArgs {
+                path: PathBuf::from("my/gene.json"),
+                project: "uuid-1".into(),
+                engine: PathBuf::from("engine.py"),
+                inputs: Some(PathBuf::from("in.json")),
+            }
+        );
+        let a = parse_publish_args(&argv(&["--project", "u", "--engine", "e.py"])).unwrap();
+        assert_eq!(a.path, PathBuf::from("gene.json"));
+        assert_eq!(a.inputs, None);
+    }
+
+    /// Same fallback as the server's determinism probe: port defaults.
+    #[test]
+    fn q681_default_inputs_are_port_defaults() {
+        let doc = json!({ "inputs": [
+            { "key": "r", "data_type": "scalar", "unit": "1/year", "default": 1.5 },
+            { "key": "K", "data_type": "scalar", "unit": "individuals" }
+        ]});
+        assert_eq!(default_inputs(&doc), json!({ "r": 1.5 }));
+    }
+
+    /// The code goes to the server byte-for-byte: publish compares its SHA-256.
+    #[test]
+    fn q681_engine_code_is_sent_verbatim() {
+        let code = "def run(inputs):\n    return {'x': 1}\n\n";
+        let patch = engine_patch_body(code);
+        assert_eq!(patch["engine"]["generated_code"], code);
+        assert_eq!(patch["phase"], "validate");
+        let run = sandbox_run_body(code, &json!({ "r": 1.5 }), "d-1");
+        assert_eq!(
+            run,
+            json!({ "code": code, "inputs": { "r": 1.5 }, "draft_id": "d-1" })
         );
     }
 

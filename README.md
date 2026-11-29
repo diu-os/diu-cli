@@ -22,18 +22,25 @@ diu --version
 diu new my_gene                 # scaffold my_gene/gene.json + README.md
 diu test my_gene/gene.json      # kernel Gate 1, locally; exit code 0 = pass
 diu import my_gene/gene.json    # candidate: Gate 1 + identity / revision / content_hash
+DIU_TOKEN=... diu publish my_gene/gene.json --project <uuid> --engine my_gene/engine.py
 diu mcp                         # MCP server on stdio for AI agents (see below)
 ```
 
 - `diu test` and `diu import` run offline. No token, no network.
 - `content_hash` is RFC 8785 (JCS) → SHA-256 of the passport: key order does not matter.
 - A local pass is necessary, not sufficient. On publish the DIU OS server re-runs every
-  gate and adds what a local tool cannot know: the DOI retraction list, the Gate 2 review
-  and project ownership.
-- **Publishing from the CLI does not work yet.** The server rejects every `diu publish`
-  request (400): the CLI sends a draft phase the server does not accept, and it cannot
-  supply the engine code and the passing test run that publish requires. Until this is
-  fixed, publish a gene through Module Builder on the site.
+  gate and adds what a local tool cannot know: the DOI retraction list, a server run of
+  the engine code and project ownership. A DOI the resolver does not know is a warning
+  (`doi_unverified`), not a refusal.
+- `diu publish` (0.5.0) needs the engine code as a separate file (`--engine engine.py`;
+  `gene.json` is the passport, not the code). It walks the Module Builder path: draft →
+  engine code (byte-for-byte) → a server sandbox run of that exact code (inputs from
+  `--inputs in.json`, else the ports' `default` values) → publish. Without `--engine` it
+  refuses before touching the network. Needs a Laboratory account; the run counts
+  against the daily sandbox quota.
+- Gate 1 (kernel 0.4.0) checks content, not only presence: no `REPLACE` marker left,
+  a declared ORCID has a valid ISO 7064 check digit, port `data_type` is one of
+  `scalar | series | matrix | string`.
 
 ## Use from an AI agent (MCP)
 
