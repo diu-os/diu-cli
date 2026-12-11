@@ -419,6 +419,7 @@ fn tool_evaluate_criterion(args: &Map<String, Value>) -> Result<Value, String> {
             NoMeasurement::NotConverged => "not_converged",
             NoMeasurement::RSquaredNotFinite => "r_squared_not_finite",
             NoMeasurement::OutOfDomain => "out_of_domain",
+            NoMeasurement::NoGradient => "no_gradient",
         });
         (evaluate_fit(&set, measurements), "evaluate_fit", why)
     } else {
