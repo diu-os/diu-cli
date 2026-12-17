@@ -28,6 +28,9 @@ diu mcp                         # MCP server on stdio for AI agents (see below)
 
 - `diu test` and `diu import` run offline. No token, no network.
 - `content_hash` is RFC 8785 (JCS) → SHA-256 of the passport: key order does not matter.
+  **Breaking in 0.6.0 (kernel 0.5.0):** for passports where one field name continues another
+  with a space or `!`, or has characters that JSON escapes or that lie outside the Unicode
+  basic plane, the hash differs from the one `diu` 0.5.0 and earlier printed.
 - A local pass is necessary, not sufficient. On publish the DIU OS server re-runs every
   gate and adds what a local tool cannot know: the DOI retraction list, a server run of
   the engine code and project ownership. A DOI the resolver does not know is a warning
