@@ -77,7 +77,8 @@ fn print_help() {
          \x20                                     read-only): claude mcp add diu -- diu mcp\n\n\
          ENV (publish only):\n\
          \x20 DIU_API     instance base URL (default {DEFAULT_API})\n\
-         \x20 DIU_TOKEN   JWT bearer token (required)\n\n\
+         \x20 DIU_TOKEN   JWT bearer token (required; lives 8 h, revoked by\n\
+         \x20             sign out everywhere or a password change)\n\n\
          The local gate is the byte-identical validator the server runs (diu-kernel).\n\
          `diu import` prints a candidate, never a published module. import_refused\n\
          is operational, not a scientific INVALID. Server-only checks (DOI retraction\n\
@@ -416,12 +417,28 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Send one request; non-2xx becomes `Err(status + body)`.
+/// Sentence for a session the server no longer accepts (SEC-2, D-146): the token
+/// expired (8 h) or was revoked (sign out everywhere, password change or reset).
+const SESSION_ENDED: &str = "token expired or revoked, sign in again \
+     and set a fresh DIU_TOKEN";
+
+/// Send one request; non-2xx becomes `Err(status + body)`, except the two
+/// session-end answers, which become one plain sentence.
 fn send_json(req: reqwest::blocking::RequestBuilder, what: &str) -> Result<Value, String> {
     let resp = req.send().map_err(|e| format!("{what}: {e}"))?;
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() {
+        // `diu publish` sends no password: any 401 is about the token.
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(format!("{what}: {SESSION_ENDED}"));
+        }
+        let code = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string));
+        if status == reqwest::StatusCode::FORBIDDEN && code.as_deref() == Some("account_disabled") {
+            return Err(format!("{what}: this account is disabled"));
+        }
         return Err(format!("{what}: server refused ({status}): {text}"));
     }
     serde_json::from_str(&text).map_err(|e| format!("{what}: invalid response: {e}"))
@@ -575,6 +592,73 @@ fn cmd_publish(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One canned HTTP answer on a local port; returns the base URL.
+    fn one_shot_server(status_line: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// SEC-2 (D-146): an expired or revoked DIU_TOKEN gets one plain sentence,
+    /// not a raw status line.
+    #[test]
+    fn sec2_revoked_or_expired_token_says_sign_in_again() {
+        let url = one_shot_server(
+            "401 Unauthorized",
+            r#"{"error":"auth","message":"token expired or revoked, sign in again"}"#,
+        );
+        let client = reqwest::blocking::Client::new();
+        let err = send_json(
+            client
+                .post(format!("{url}/api/v1/projects/p/drafts"))
+                .bearer_auth("old"),
+            "create draft",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("token expired or revoked, sign in again"),
+            "{err}"
+        );
+        assert!(err.contains("DIU_TOKEN"), "{err}");
+    }
+
+    #[test]
+    fn sec2_disabled_account_is_named() {
+        let url = one_shot_server(
+            "403 Forbidden",
+            r#"{"error":"account_disabled","message":"this account is disabled"}"#,
+        );
+        let client = reqwest::blocking::Client::new();
+        let err =
+            send_json(client.post(format!("{url}/x")).bearer_auth("t"), "publish").unwrap_err();
+        assert!(err.contains("account is disabled"), "{err}");
+    }
+
+    /// A 403 that is not about the session (tier gate) keeps the server's text.
+    #[test]
+    fn sec2_other_refusals_unchanged() {
+        let url = one_shot_server(
+            "403 Forbidden",
+            r#"{"error":"tier","message":"Laboratory tier required"}"#,
+        );
+        let client = reqwest::blocking::Client::new();
+        let err =
+            send_json(client.post(format!("{url}/x")).bearer_auth("t"), "publish").unwrap_err();
+        assert!(err.contains("server refused (403 Forbidden)"), "{err}");
+        assert!(err.contains("Laboratory tier required"), "{err}");
+    }
 
     #[test]
     fn scaffold_skeleton_fails_gate1_until_filled() {

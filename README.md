@@ -27,6 +27,7 @@ diu mcp                         # MCP server on stdio for AI agents (see below)
 ```
 
 - `diu test` and `diu import` run offline. No token, no network.
+- `DIU_TOKEN` is the session token of your account. It lives 8 hours and stops working when you sign out everywhere or change your password; `diu publish` then says `token expired or revoked, sign in again`.
 - `content_hash` is RFC 8785 (JCS) → SHA-256 of the passport: key order does not matter.
   **Breaking in 0.6.0 (kernel 0.5.0):** for passports where one field name continues another
   with a space or `!`, or has characters that JSON escapes or that lie outside the Unicode
