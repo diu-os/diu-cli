@@ -8,6 +8,7 @@ and one verification test. `diu` checks that passport with the same Gate 1 code 
 DIU OS server runs (`diu-kernel`), so a local pass and a server pass cannot drift.
 
 **License:** Apache-2.0. **Kernel:** [`diu-kernel`](https://github.com/diu-os/diu-kernel).
+**Re-check an export** without Rust: [`recheck`](https://github.com/diu-os/recheck).
 
 ## Install
 
